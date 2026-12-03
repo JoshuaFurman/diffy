@@ -63,10 +63,16 @@ function M.setup_highlights()
 
   local default_add = light and 0x1a7f37 or 0x3fb950
   local default_del = light and 0xcf222e or 0xf85149
+  local default_ours = light and 0x0969da or 0x58a6ff
+  local default_theirs = light and 0x9a6700 or 0xd29922
   local add_accent =
     get_hl_color({ 'Added', 'GitSignsAdd', 'DiagnosticOk' }, 'fg', default_add)
   local del_accent =
     get_hl_color({ 'Removed', 'GitSignsDelete', 'DiagnosticError' }, 'fg', default_del)
+  local ours_accent =
+    get_hl_color({ 'DiagnosticInfo', 'Function', 'Identifier' }, 'fg', default_ours)
+  local theirs_accent =
+    get_hl_color({ 'DiagnosticWarn', 'Constant', 'Special' }, 'fg', default_theirs)
 
   if add_accent == base_bg then
     add_accent = default_add
@@ -74,20 +80,40 @@ function M.setup_highlights()
   if del_accent == base_bg then
     del_accent = default_del
   end
+  if ours_accent == base_bg then
+    ours_accent = default_ours
+  end
+  if theirs_accent == base_bg or theirs_accent == ours_accent then
+    theirs_accent = default_theirs
+  end
 
   local line_alpha = light and 0.14 or 0.16
   local text_alpha = light and 0.32 or 0.34
+  local resolved_line_alpha = light and 0.08 or 0.10
+  local resolved_text_alpha = light and 0.16 or 0.18
 
   local add_line_bg = blend_color(base_bg, add_accent, line_alpha)
   local del_line_bg = blend_color(base_bg, del_accent, line_alpha)
   local add_text_bg = blend_color(base_bg, add_accent, text_alpha)
   local del_text_bg = blend_color(base_bg, del_accent, text_alpha)
 
+  local ours_line_bg = blend_color(base_bg, ours_accent, line_alpha)
+  local theirs_line_bg = blend_color(base_bg, theirs_accent, line_alpha)
+  local ours_text_bg = blend_color(base_bg, ours_accent, text_alpha)
+  local theirs_text_bg = blend_color(base_bg, theirs_accent, text_alpha)
+  local resolved_line_bg = blend_color(base_bg, add_accent, resolved_line_alpha)
+  local resolved_text_bg = blend_color(base_bg, add_accent, resolved_text_alpha)
+  local placeholder_bg = blend_color(base_bg, theirs_accent, light and 0.12 or 0.14)
+
   local filler_bg = blend_color(base_bg, base_fg, light and 0.03 or 0.04)
   local filler_fg = blend_color(filler_bg, non_text_fg, light and 0.45 or 0.55)
 
   local add_nr_fg = blend_color(add_line_bg, base_fg, 0.52)
   local del_nr_fg = blend_color(del_line_bg, base_fg, 0.52)
+  local ours_nr_fg = blend_color(ours_line_bg, base_fg, 0.52)
+  local theirs_nr_fg = blend_color(theirs_line_bg, base_fg, 0.52)
+  local resolved_nr_fg = blend_color(resolved_line_bg, base_fg, 0.48)
+  local resolved_sign_fg = blend_color(resolved_line_bg, add_accent, 0.85)
 
   local defs = {
     DiffyAdd = { bg = add_line_bg, ctermbg = light and 194 or 22 },
@@ -135,6 +161,65 @@ function M.setup_highlights()
       bg = filler_bg,
       ctermfg = light and 248 or 240,
       ctermbg = light and 255 or 234,
+    },
+    DiffyConflictOurs = { bg = ours_line_bg, ctermbg = light and 153 or 17 },
+    DiffyConflictTheirs = { bg = theirs_line_bg, ctermbg = light and 223 or 58 },
+    DiffyConflictOursText = { bg = ours_text_bg, ctermbg = light and 117 or 24 },
+    DiffyConflictTheirsText = { bg = theirs_text_bg, ctermbg = light and 222 or 94 },
+    DiffyConflictOursSign = {
+      fg = ours_accent,
+      bg = ours_line_bg,
+      ctermfg = light and 26 or 75,
+      ctermbg = light and 153 or 17,
+    },
+    DiffyConflictTheirsSign = {
+      fg = theirs_accent,
+      bg = theirs_line_bg,
+      ctermfg = light and 130 or 179,
+      ctermbg = light and 223 or 58,
+    },
+    DiffyConflictOursNr = {
+      fg = ours_nr_fg,
+      bg = ours_line_bg,
+      ctermfg = light and 242 or 246,
+      ctermbg = light and 153 or 17,
+    },
+    DiffyConflictTheirsNr = {
+      fg = theirs_nr_fg,
+      bg = theirs_line_bg,
+      ctermfg = light and 242 or 246,
+      ctermbg = light and 223 or 58,
+    },
+    DiffyConflictResolved = { bg = resolved_line_bg, ctermbg = light and 194 or 22 },
+    DiffyConflictResolvedText = { bg = resolved_text_bg, ctermbg = light and 157 or 28 },
+    DiffyConflictResolvedSign = {
+      fg = resolved_sign_fg,
+      bg = resolved_line_bg,
+      ctermfg = light and 28 or 77,
+      ctermbg = light and 194 or 22,
+    },
+    DiffyConflictResolvedNr = {
+      fg = resolved_nr_fg,
+      bg = resolved_line_bg,
+      ctermfg = light and 242 or 246,
+      ctermbg = light and 194 or 22,
+    },
+    DiffyConflictPlaceholder = {
+      fg = theirs_accent,
+      bg = placeholder_bg,
+      italic = true,
+      ctermfg = light and 130 or 179,
+      ctermbg = light and 223 or 58,
+    },
+    DiffyConflictResultBadge = {
+      fg = add_accent,
+      italic = true,
+      ctermfg = light and 28 or 77,
+    },
+    DiffyConflictEditedBadge = {
+      fg = ours_accent,
+      italic = true,
+      ctermfg = light and 26 or 75,
     },
   }
 
@@ -333,6 +418,74 @@ function M.highlight(left, right, data)
   M.setup_highlights()
   highlight_side(left, data.left_line_info, data.word_diffs or {}, 'left', 'DiffyDelete')
   highlight_side(right, data.right_line_info, data.word_diffs or {}, 'right', 'DiffyAdd')
+end
+
+local function highlight_conflict_side(buf, info, word_diffs, side, unresolved_group, states)
+  vim.api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
+  local side_empty = {}
+  empty_rows[buf] = side_empty
+
+  for row, line in ipairs(info or {}) do
+    local line_group
+    local inline_group
+    if line.type == 'conflict' then
+      local state = states and line.conflict_id and states[line.conflict_id]
+      if state and state ~= 'unresolved' then
+        line_group = 'DiffyConflictResolved'
+        inline_group = 'DiffyConflictResolvedText'
+      else
+        line_group = unresolved_group
+        inline_group = unresolved_group .. 'Text'
+      end
+    elseif line.type == 'empty' then
+      line_group = 'DiffyFiller'
+      side_empty[row] = true
+    elseif line.type == 'separator' then
+      line_group = 'DiffySeparator'
+    end
+
+    if line_group then
+      vim.api.nvim_buf_set_extmark(buf, namespace, row - 1, 0, {
+        end_row = row,
+        end_col = 0,
+        hl_group = line_group,
+        hl_eol = true,
+        priority = LINE_HL_PRIORITY,
+      })
+    end
+
+    if inline_group then
+      local ranges = word_diffs[row] and word_diffs[row][side] or {}
+      for _, range in ipairs(ranges) do
+        vim.api.nvim_buf_set_extmark(buf, namespace, row - 1, range.start, {
+          end_col = range.stop,
+          hl_group = inline_group,
+          priority = INLINE_HL_PRIORITY,
+        })
+      end
+    end
+  end
+end
+
+-- Apply conflict-specific highlights (Ours/Theirs when unresolved, muted green when resolved).
+function M.highlight_conflict(left, right, data, conflict_states)
+  M.setup_highlights()
+  highlight_conflict_side(
+    left,
+    data.left_line_info,
+    data.word_diffs or {},
+    'left',
+    'DiffyConflictOurs',
+    conflict_states
+  )
+  highlight_conflict_side(
+    right,
+    data.right_line_info,
+    data.word_diffs or {},
+    'right',
+    'DiffyConflictTheirs',
+    conflict_states
+  )
 end
 
 -- Pad the shorter side with virtual rows and render diagonal hatches on empty filler rows.

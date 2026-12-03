@@ -13,6 +13,7 @@ A Neovim plugin for displaying git diffs in a side-by-side floating window, simi
 - Toggle staging for the current hunk with `a`
 - Current hunk state in the footer (staged, unstaged, or partial), without covering code
 - Support for different diff targets (HEAD, staged, specific commits)
+- 3-pane merge conflict resolver (Current vs. Incoming on top, live toggleable & editable Result on bottom) with automatic conflict detection and Base (common ancestor) peek
 
 ## Installation
 
@@ -44,9 +45,10 @@ use {
 
 ### Commands
 
-- `:Diffy` - Show diff for current file against HEAD
+- `:Diffy` - Show diff for current file against HEAD (automatically opens Merge Conflict Mode if the buffer contains conflict markers)
 - `:Diffy staged` - Show diff for staged changes
 - `:Diffy <commit>` - Show diff for current file at specific commit
+- `:Diffy conflicts` - Explicitly open Merge Conflict Mode for the current buffer
 
 ### Key Mappings
 
@@ -58,6 +60,23 @@ When the diff window is open:
 - `n` - Jump to the next hunk
 - `p` - Jump to the previous hunk
 - `a` - Toggle staging for the current hunk
+
+When Merge Conflict Mode is open (top Current / Incoming compare panes):
+- `1` - Accept Current (left / ours)
+- `2` - Accept Incoming (right / theirs)
+- `b` - Accept Both (ours then theirs)
+- `B` - Accept Both reversed (theirs then ours)
+- `x` - Accept Neither (remove conflict lines)
+- `u` - Reset current conflict to unresolved
+- `e` - Jump into the bottom Result pane to edit the current conflict (auto-seeds Ours + Theirs if unresolved)
+- `<Tab>` - Switch focus between the top compare panes and the editable Result pane
+- `r` - Toggle visibility of the bottom Result pane
+- `v` - Peek at the Base (common ancestor) for the current conflict (`diff3` or git stage `:1:`)
+- `n` / `p` - Jump to next / previous conflict
+- `w` - Apply the resolved Result back to the source buffer (without writing to disk or staging)
+- `q` / `<Esc>` / `<C-c>` - Close (prompts before discarding unsaved resolutions)
+
+Inside the bottom Result pane, all normal Vim editing keys work untouched; press `<Tab>` in Normal mode to return to the top compare panes.
 
 ## Configuration
 

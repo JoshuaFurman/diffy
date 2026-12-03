@@ -200,6 +200,7 @@ local ok, err = xpcall(function()
   test_stage_hunk_patch_selection()
   test_ui_creation()
   dofile("tests/render.lua")()
+  dofile("tests/conflict.lua")()
 end, debug.traceback)
 if not ok then
   print(err)

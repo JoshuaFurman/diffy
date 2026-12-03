@@ -402,8 +402,9 @@ end
 
 -- Open the diff viewer window
 function M.open_diff_window(diff_data)
-  -- Close any existing diff windows
+  -- Close any existing diff or conflict windows
   M.close_diff_window()
+  require("diffy.conflict_ui").close_conflict_window(true)
   active_diff_data = diff_data
   source_win = vim.api.nvim_get_current_win()
   source_buf = vim.api.nvim_get_current_buf()

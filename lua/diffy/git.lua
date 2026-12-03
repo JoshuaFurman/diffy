@@ -36,17 +36,26 @@ end
 
 -- Get git root directory
 function M.get_git_root(file_path)
-  local Job = require('plenary.job')
+  local cwd = vim.fn.fnamemodify(file_path, ':p:h')
+  local ok_plenary, Job = pcall(require, 'plenary.job')
+  if ok_plenary then
+    local job = Job:new({
+      command = 'git',
+      args = { 'rev-parse', '--show-toplevel' },
+      cwd = cwd,
+    })
 
-  local job = Job:new({
-    command = 'git',
-    args = { 'rev-parse', '--show-toplevel' },
-    cwd = vim.fn.fnamemodify(file_path, ':p:h'),
-  })
+    local result = job:sync()
 
-  local result = job:sync()
+    if job.code ~= 0 or #result == 0 then
+      return nil
+    end
 
-  if job.code ~= 0 or #result == 0 then
+    return result[1]
+  end
+
+  local result = vim.fn.systemlist({ 'git', '-C', cwd, 'rev-parse', '--show-toplevel' })
+  if vim.v.shell_error ~= 0 or #result == 0 then
     return nil
   end
 
@@ -804,6 +813,109 @@ function M.compute_word_diff(old_line, new_line)
   return result
 end
 
+-- Fetch a file's content at a specific git index stage (1=base, 2=ours, 3=theirs).
+function M.get_stage_content(git_root, rel_path, stage)
+  if not git_root or not rel_path or not stage then
+    return nil
+  end
+
+  local spec = string.format(':%d:%s', stage, rel_path)
+  local ok_plenary, Job = pcall(require, 'plenary.job')
+  if ok_plenary then
+    local job = Job:new({
+      command = 'git',
+      args = { 'show', spec },
+      cwd = git_root,
+    })
+    local result = job:sync()
+    if job.code ~= 0 then
+      return nil
+    end
+    return result
+  end
+
+  local result = vim.fn.systemlist({ 'git', '-C', git_root, 'show', spec })
+  if vim.v.shell_error ~= 0 then
+    return nil
+  end
+  return result
+end
+
+-- Align two lists of lines using Neovim's histogram + linematch algorithm.
+-- Returns an array of { left = idx_or_nil, right = idx_or_nil }.
+function M.align_line_pairs(old_lines, new_lines)
+  local old_count = #(old_lines or {})
+  local new_count = #(new_lines or {})
+  local pairs = {}
+
+  if old_count == 0 and new_count == 0 then
+    return pairs
+  end
+
+  if old_count == 0 then
+    for i = 1, new_count do
+      pairs[#pairs + 1] = { left = nil, right = i }
+    end
+    return pairs
+  end
+
+  if new_count == 0 then
+    for i = 1, old_count do
+      pairs[#pairs + 1] = { left = i, right = nil }
+    end
+    return pairs
+  end
+
+  local sub_hunks = vim.diff(
+    table.concat(old_lines, '\n') .. '\n',
+    table.concat(new_lines, '\n') .. '\n',
+    {
+      result_type = 'indices',
+      algorithm = 'histogram',
+      linematch = LINEMATCH_MAX_LINES,
+    }
+  )
+
+  local old_pos = 1
+  local new_pos = 1
+
+  for _, hunk in ipairs(sub_hunks) do
+    local s_old, c_old, s_new, c_new = hunk[1], hunk[2], hunk[3], hunk[4]
+    local gap_old_end = c_old > 0 and (s_old - 1) or s_old
+    local gap_new_end = c_new > 0 and (s_new - 1) or s_new
+
+    while old_pos <= gap_old_end and new_pos <= gap_new_end do
+      pairs[#pairs + 1] = { left = old_pos, right = new_pos }
+      old_pos = old_pos + 1
+      new_pos = new_pos + 1
+    end
+
+    local span = math.max(c_old, c_new)
+    for offset = 0, span - 1 do
+      local left_idx = offset < c_old and (s_old + offset) or nil
+      local right_idx = offset < c_new and (s_new + offset) or nil
+      pairs[#pairs + 1] = { left = left_idx, right = right_idx }
+    end
+
+    if c_old > 0 then
+      old_pos = s_old + c_old
+    end
+    if c_new > 0 then
+      new_pos = s_new + c_new
+    end
+  end
+
+  while old_pos <= old_count or new_pos <= new_count do
+    local left_idx = old_pos <= old_count and old_pos or nil
+    local right_idx = new_pos <= new_count and new_pos or nil
+    pairs[#pairs + 1] = { left = left_idx, right = right_idx }
+    old_pos = old_pos + 1
+    new_pos = new_pos + 1
+  end
+
+  return pairs
+end
+
 -- Parse diff and create aligned content for side-by-side view
 -- Uses similarity-based linematch pairing within each hunk for accurate alignment
 function M.parse_and_align_diff(diff_text)
@@ -862,68 +974,21 @@ function M.parse_and_align_diff(diff_text)
       return
     end
 
-    if rem_count == 0 then
-      for i = 1, add_count do
-        emit_row(nil, pending_adds[i])
-      end
-    elseif add_count == 0 then
-      for i = 1, rem_count do
-        emit_row(pending_removes[i], nil)
-      end
-    else
-      local old_lines = {}
-      for i = 1, rem_count do
-        old_lines[i] = pending_removes[i].content
-      end
-      local new_lines = {}
-      for i = 1, add_count do
-        new_lines[i] = pending_adds[i].content
-      end
+    local old_lines = {}
+    for i = 1, rem_count do
+      old_lines[i] = pending_removes[i].content
+    end
+    local new_lines = {}
+    for i = 1, add_count do
+      new_lines[i] = pending_adds[i].content
+    end
 
-      local sub_hunks = vim.diff(
-        table.concat(old_lines, '\n') .. '\n',
-        table.concat(new_lines, '\n') .. '\n',
-        {
-          result_type = 'indices',
-          algorithm = 'histogram',
-          linematch = LINEMATCH_MAX_LINES,
-        }
+    local aligned = M.align_line_pairs(old_lines, new_lines)
+    for _, pair in ipairs(aligned) do
+      emit_row(
+        pair.left and pending_removes[pair.left] or nil,
+        pair.right and pending_adds[pair.right] or nil
       )
-
-      local old_pos = 1
-      local new_pos = 1
-
-      for _, hunk in ipairs(sub_hunks) do
-        local s_old, c_old, s_new, c_new = hunk[1], hunk[2], hunk[3], hunk[4]
-        local gap_old_end = c_old > 0 and (s_old - 1) or s_old
-        local gap_new_end = c_new > 0 and (s_new - 1) or s_new
-
-        while old_pos <= gap_old_end and new_pos <= gap_new_end do
-          emit_row(pending_removes[old_pos], pending_adds[new_pos])
-          old_pos = old_pos + 1
-          new_pos = new_pos + 1
-        end
-
-        local span = math.max(c_old, c_new)
-        for offset = 0, span - 1 do
-          local rem = offset < c_old and pending_removes[s_old + offset] or nil
-          local add = offset < c_new and pending_adds[s_new + offset] or nil
-          emit_row(rem, add)
-        end
-
-        if c_old > 0 then
-          old_pos = s_old + c_old
-        end
-        if c_new > 0 then
-          new_pos = s_new + c_new
-        end
-      end
-
-      while old_pos <= rem_count or new_pos <= add_count do
-        emit_row(pending_removes[old_pos], pending_adds[new_pos])
-        old_pos = old_pos + 1
-        new_pos = new_pos + 1
-      end
     end
 
     pending_removes = {}
