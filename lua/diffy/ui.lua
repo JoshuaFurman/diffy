@@ -419,19 +419,25 @@ function M.open_diff_window(diff_data)
   -- Get current filetype for syntax
   local ft = vim.bo.filetype
 
-  -- Create left content buffer
+  -- Create left content buffer (populate lines before attaching syntax)
   left_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[left_buf].buftype = "nofile"
   vim.bo[left_buf].bufhidden = "wipe"
-  vim.bo[left_buf].filetype = ft
   vim.api.nvim_buf_set_lines(left_buf, 0, -1, false, diff_data.left_content)
+  render.attach_syntax(left_buf, diff_data.left_content, diff_data.left_line_info, ft, source_buf)
 
-  -- Create right content buffer
+  -- Create right content buffer (populate lines before attaching syntax)
   right_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[right_buf].buftype = "nofile"
   vim.bo[right_buf].bufhidden = "wipe"
-  vim.bo[right_buf].filetype = ft
   vim.api.nvim_buf_set_lines(right_buf, 0, -1, false, diff_data.right_content)
+  render.attach_syntax(
+    right_buf,
+    diff_data.right_content,
+    diff_data.right_line_info,
+    ft,
+    source_buf
+  )
 
   -- Create left content window
   left_win = vim.api.nvim_open_win(left_buf, false, {
@@ -469,6 +475,8 @@ function M.open_diff_window(diff_data)
     wo.number = true
     wo.relativenumber = false
     wo.numberwidth = 1
+    wo.cursorline = true
+    wo.cursorlineopt = "number"
     wo.signcolumn = "no"
     wo.foldcolumn = "0"
     wo.foldenable = false
@@ -656,18 +664,34 @@ function M.statuscolumn()
   local info = active_diff_data
     and (win == left_win and active_diff_data.left_line_info or active_diff_data.right_line_info)
   local line = info and info[vim.v.lnum]
-  local group = "LineNr"
-  local sign = " "
+  local virtnum = vim.v.virtnum
+
+  if virtnum < 0 or (line and line.type == "empty") then
+    return string.format("%%#DiffyFillerNr#  %" .. gutter_width .. "s │ ", "")
+  end
+
+  if line and line.type == "separator" then
+    return string.format("%%#DiffySeparator#  %" .. gutter_width .. "s │ ", "")
+  end
+
+  local number = (virtnum == 0 and line and line.num) and tostring(line.num) or ""
   if line and line.type == "remove" then
-    group, sign = "DiffyDelete", "-"
+    if virtnum == 0 then
+      return string.format(
+        "%%#DiffyDeleteSign#-%%#DiffyDeleteNr# %" .. gutter_width .. "s │ ",
+        number
+      )
+    end
+    return string.format("%%#DiffyDeleteNr#  %" .. gutter_width .. "s │ ", "")
   elseif line and line.type == "add" then
-    group, sign = "DiffyAdd", "+"
+    if virtnum == 0 then
+      return string.format("%%#DiffyAddSign#+%%#DiffyAddNr# %" .. gutter_width .. "s │ ", number)
+    end
+    return string.format("%%#DiffyAddNr#  %" .. gutter_width .. "s │ ", "")
   end
-  local number = line and line.num and tostring(line.num) or ""
-  if vim.v.virtnum ~= 0 then
-    sign, number = " ", ""
-  end
-  return string.format("%%#%s#%s %" .. gutter_width .. "s │ ", group, sign, number)
+
+  -- Omit explicit %#LineNr# on context rows so cursorlineopt=number uses CursorLineNr natively.
+  return string.format("  %" .. gutter_width .. "s │ ", number)
 end
 
 function M.apply_line_numbers(_left, _right, diff_data)
@@ -735,6 +759,11 @@ function M.setup_scroll_sync()
   })
   vim.api.nvim_create_autocmd("ColorScheme", {
     group = ui_group,
+    callback = setup_highlights,
+  })
+  vim.api.nvim_create_autocmd("OptionSet", {
+    group = ui_group,
+    pattern = "background",
     callback = setup_highlights,
   })
 end

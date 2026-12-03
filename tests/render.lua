@@ -39,6 +39,64 @@ local function test_inline_ranges()
     left = { { start = 1, stop = 2 } },
     right = { { start = 1, stop = 2 } },
   })
+  equal(git.compute_word_diff('a b', 'a   b'), {
+    left = {},
+    right = { { start = 2, stop = 4 } },
+  })
+  equal(git.compute_word_diff('    a', '  a'), {
+    left = { { start = 2, stop = 4 } },
+    right = {},
+  })
+
+  -- Token-level diffing avoids confetti inside identifiers.
+  equal(git.compute_word_diff('local x = get_user_name()', 'local x = get_account_name()'), {
+    left = { { start = 14, stop = 18 } },
+    right = { { start = 14, stop = 21 } },
+  })
+  equal(git.compute_word_diff('local x = get_user_name()', 'local x = fetch_account_id()'), {
+    left = { { start = 10, stop = 23 } },
+    right = { { start = 10, stop = 26 } },
+  })
+  equal(
+    git.compute_word_diff('function calculateTotal(items)', 'function computeSum(items)'),
+    {
+      left = { { start = 9, stop = 23 } },
+      right = { { start = 9, stop = 19 } },
+    }
+  )
+
+  -- Completely rewritten lines suppress noisy inline highlights.
+  equal(git.compute_word_diff('    local x = foo(bar)', '    -- new comment'), nil)
+end
+
+local function test_linematch_alignment()
+  local data = git.parse_and_align_diff(table.concat({
+    '--- a/test.lua',
+    '+++ b/test.lua',
+    '@@ -1,3 +1,6 @@',
+    ' local function run()',
+    '-  local x = foo(bar)',
+    '+  -- new comment',
+    '+  if ready then',
+    '+    local x = foo(baz)',
+    '+  end',
+    ' end',
+  }, '\n'))
+
+  -- Lines 2-3 should be pure additions; old line 2 should pair with new line 4.
+  equal(data.left_line_info[2].type, 'empty')
+  equal(data.right_content[2], '  -- new comment')
+  equal(data.left_line_info[3].type, 'empty')
+  equal(data.right_content[3], '  if ready then')
+
+  equal(data.left_line_info[4].type, 'remove')
+  equal(data.right_line_info[4].type, 'add')
+  equal(data.left_content[4], '  local x = foo(bar)')
+  equal(data.right_content[4], '    local x = foo(baz)')
+  assert(data.word_diffs[4], 'Paired similar line should receive inline word diff')
+
+  equal(data.left_line_info[5].type, 'empty')
+  equal(data.right_content[5], '  end')
 end
 
 local function diff_windows()
@@ -62,13 +120,14 @@ local function test_rendering()
   local data = git.parse_and_align_diff(table.concat({
     '--- a/test',
     '+++ b/test',
-    '@@ -1,5 +1,6 @@',
+    '@@ -1,5 +1,7 @@',
     ' context',
     '-short',
     '+' .. long_line,
     ' after wrap',
     '-a=1; b=2',
     '+a=3; b=4',
+    '+added line',
     '+',
     ' end',
   }, '\n'))
@@ -77,6 +136,7 @@ local function test_rendering()
     long_line,
     'after wrap',
     'a=3; b=4',
+    'added line',
     '',
     'end',
   })
@@ -86,6 +146,8 @@ local function test_rendering()
   local right_buf = vim.api.nvim_win_get_buf(right)
   for _, win in ipairs({ left, right }) do
     assert(vim.wo[win].wrap, 'Wrapping must be enabled by default')
+    assert(vim.wo[win].cursorline, 'Cursorline must be enabled for active line cue')
+    equal(vim.wo[win].cursorlineopt, 'number')
     assert(not vim.bo[vim.api.nvim_win_get_buf(win)].modifiable, 'Diff must be read-only')
   end
 
@@ -107,13 +169,36 @@ local function test_rendering()
   equal(vim.api.nvim_buf_get_lines(left_buf, 0, -1, false), data.left_content)
   equal(vim.api.nvim_buf_get_lines(right_buf, 0, -1, false), data.right_content)
 
-  for _, side in ipairs({ { left, '-    2 │ ' }, { right, '+    2 │ ' } }) do
+  -- Check gutter text and dedicated sign/number highlight groups.
+  for _, side in ipairs({
+    { left, '-    2 │ ', 'DiffyDeleteSign', 'DiffyDeleteNr' },
+    { right, '+    2 │ ', 'DiffyAddSign', 'DiffyAddNr' },
+  }) do
     local gutter = vim.api.nvim_eval_statusline(vim.wo[side[1]].statuscolumn, {
       winid = side[1],
       use_statuscol_lnum = 2,
+      highlights = true,
     })
     equal(gutter.str, side[2])
+    equal(gutter.highlights[1].group, side[3])
+    equal(gutter.highlights[2].group, side[4])
   end
+
+  -- Empty filler row must use DiffyFillerNr in the gutter, not LineNr.
+  local filler_gutter = vim.api.nvim_eval_statusline(vim.wo[left].statuscolumn, {
+    winid = left,
+    use_statuscol_lnum = 5,
+    highlights = true,
+  })
+  equal(filler_gutter.highlights[1].group, 'DiffyFillerNr')
+
+  -- Hatched filler overlay must exist on empty rows without polluting diffy_padding.
+  local filler_ns = vim.api.nvim_get_namespaces().diffy_filler
+  local filler_marks = vim.api.nvim_buf_get_extmarks(left_buf, filler_ns, { 4, 0 }, { 4, -1 }, {
+    details = true,
+  })
+  equal(#filler_marks, 1)
+  assert(filler_marks[1][4].virt_text[1][1]:find('╱', 1, true), 'Filler must use diagonal hatch')
 
   local ns = vim.api.nvim_get_namespaces().diffy_content
   for _, side in ipairs({ { left_buf, 'DiffyDelete' }, { right_buf, 'DiffyAdd' } }) do
@@ -125,6 +210,7 @@ local function test_rendering()
     equal(marks[1][4].line_hl_group, nil)
     equal(marks[1][4].end_row, 4)
     equal(marks[1][4].hl_eol, true)
+    assert(marks[1][4].priority > vim.hl.priorities.treesitter)
     equal(marks[2][4].hl_group, side[2] .. 'Text')
     equal(marks[3][4].hl_group, side[2] .. 'Text')
     assert(marks[2][4].priority > marks[1][4].priority)
@@ -134,11 +220,11 @@ local function test_rendering()
     local line_highlight = vim.api.nvim_get_hl(0, { name = side[2] })
     local inline_highlight = vim.api.nvim_get_hl(0, { name = side[2] .. 'Text' })
     assert(not line_highlight.bold, 'The entire line must not become bold')
-    equal(inline_highlight.bold, true)
+    assert(not inline_highlight.bold, 'Inline highlights must not force bold by default')
     assert(inline_highlight.bg ~= line_highlight.bg, 'Inline background should stand out')
     equal(inline_highlight.fg, nil) -- Keep the file's syntax foreground colors.
   end
-  local blank_marks = vim.api.nvim_buf_get_extmarks(right_buf, ns, { 4, 0 }, { 4, -1 }, {
+  local blank_marks = vim.api.nvim_buf_get_extmarks(right_buf, ns, { 5, 0 }, { 5, -1 }, {
     details = true,
   })
   equal(blank_marks[1][4].hl_group, 'DiffyAdd')
@@ -184,25 +270,29 @@ local function test_rendering()
   vim.api.nvim_exec_autocmds('WinScrolled', { pattern = tostring(right) })
   equal(vim.api.nvim_win_call(left, vim.fn.winsaveview).topline, 3)
 
-  vim.api.nvim_set_hl(0, 'DiffyAddText', { bg = '#123456' })
+  -- Explicit user overrides survive setup_highlights() and ColorScheme/background updates,
+  -- while unmanaged defaults automatically re-derive when background changes.
+  vim.api.nvim_set_hl(0, 'DiffyAddText', { bg = '#123456', bold = true })
   render.setup_highlights()
   equal(vim.api.nvim_get_hl(0, { name = 'DiffyAddText' }).bg, 0x123456)
+  equal(vim.api.nvim_get_hl(0, { name = 'DiffyAddText' }).bold, true)
+
+  local dark_add_bg = vim.api.nvim_get_hl(0, { name = 'DiffyAdd' }).bg
+  local background = vim.o.background
+  vim.o.background = 'light'
+  vim.api.nvim_exec_autocmds('OptionSet', { pattern = 'background' })
+  local light_add_bg = vim.api.nvim_get_hl(0, { name = 'DiffyAdd' }).bg
   assert(
-    not vim.api.nvim_get_hl(0, { name = 'DiffyAddText' }).bold,
-    'Explicit user highlights must still override the default bold style'
+    light_add_bg ~= dark_add_bg,
+    'Derived default highlights must update automatically when background changes'
   )
+  equal(vim.api.nvim_get_hl(0, { name = 'DiffyAddText' }).bg, 0x123456)
+
+  vim.o.background = background
   vim.api.nvim_set_hl(0, 'DiffyAddText', {})
   vim.api.nvim_exec_autocmds('ColorScheme', {})
   assert(vim.api.nvim_get_hl(0, { name = 'DiffyAddText' }).bg)
-  equal(vim.api.nvim_get_hl(0, { name = 'DiffyAddText' }).bold, true)
-  local background = vim.o.background
-  vim.o.background = 'light'
-  vim.api.nvim_set_hl(0, 'DiffyAdd', {})
-  render.setup_highlights()
-  equal(vim.api.nvim_get_hl(0, { name = 'DiffyAdd' }).bg, 0xdafbe1)
-  vim.o.background = background
-  vim.api.nvim_set_hl(0, 'DiffyAdd', {})
-  render.setup_highlights()
+  assert(not vim.api.nvim_get_hl(0, { name = 'DiffyAddText' }).bold)
 
   vim.api.nvim_win_set_cursor(right, { 2, 13 })
   ui.jump_to_source_location()
@@ -222,6 +312,7 @@ end
 
 return function()
   test_inline_ranges()
+  test_linematch_alignment()
   test_rendering()
   print('✓ Inline highlighting and wrapped rendering tests passed')
 end

@@ -59,13 +59,40 @@ function M.get_git_diff(git_root, rel_path, target)
 
   local args
   if target == 'staged' then
-    args = { 'diff', '--cached', '--no-color', '--no-ext-diff', '-U999999', '--', rel_path }
+    args = {
+      'diff',
+      '--cached',
+      '--no-color',
+      '--no-ext-diff',
+      '--diff-algorithm=histogram',
+      '-U999999',
+      '--',
+      rel_path,
+    }
   elseif target and target ~= '' then
     -- Compare specific commit/ref to working directory
-    args = { 'diff', '--no-color', '--no-ext-diff', '-U999999', target, '--', rel_path }
+    args = {
+      'diff',
+      '--no-color',
+      '--no-ext-diff',
+      '--diff-algorithm=histogram',
+      '-U999999',
+      target,
+      '--',
+      rel_path,
+    }
   else
     -- Default: compare HEAD to working directory
-    args = { 'diff', '--no-color', '--no-ext-diff', '-U999999', 'HEAD', '--', rel_path }
+    args = {
+      'diff',
+      '--no-color',
+      '--no-ext-diff',
+      '--diff-algorithm=histogram',
+      '-U999999',
+      'HEAD',
+      '--',
+      rel_path,
+    }
   end
 
   local job = Job:new({
@@ -543,47 +570,242 @@ function M.stage_hunk(diff_data, display_line)
   return M.toggle_hunk_stage(diff_data, display_line)
 end
 
--- Diff characters rather than bytes so highlight boundaries never split UTF-8.
-local function split_characters(line)
-  local characters = vim.fn.split(line, '\\zs')
-  local offsets = { 0 }
-  for _, character in ipairs(characters) do
-    offsets[#offsets + 1] = offsets[#offsets] + #character
+local LINEMATCH_MAX_LINES = 60
+local INLINE_SIMILARITY_MIN = 0.25
+local TOKEN_REFINE_SHARED_MIN = 0.60
+local GAP_COALESCE_MAX_BYTES = 2
+
+local function utf8_char_len(byte)
+  if byte < 0x80 then
+    return 1
+  elseif byte < 0xE0 then
+    return 2
+  elseif byte < 0xF0 then
+    return 3
   end
-  local text = #characters > 0 and table.concat(characters, '\n') .. '\n' or ''
-  return text, offsets
+  return 4
+end
+
+local function is_word_byte(byte)
+  return (byte >= 48 and byte <= 57) -- 0-9
+    or (byte >= 65 and byte <= 90) -- A-Z
+    or (byte >= 97 and byte <= 122) -- a-z
+    or (byte >= 0xC2 and byte <= 0xDF) -- 2-byte UTF-8 letters (e.g. accented Latin, Cyrillic)
+end
+
+-- Split a line into UTF-8-safe word, whitespace, and punctuation tokens with byte offsets.
+local function tokenize_line(line)
+  local tokens = {}
+  local offsets = { 0 }
+  local len = #line
+  local i = 1
+
+  while i <= len do
+    local byte = line:byte(i)
+    local start_idx = i
+
+    if byte == 32 then
+      while i <= len and line:byte(i) == 32 do
+        i = i + 1
+      end
+    elseif byte == 9 then
+      while i <= len and line:byte(i) == 9 do
+        i = i + 1
+      end
+    elseif is_word_byte(byte) then
+      while i <= len and is_word_byte(line:byte(i)) do
+        i = i + utf8_char_len(line:byte(i))
+      end
+    else
+      i = i + utf8_char_len(byte)
+    end
+
+    tokens[#tokens + 1] = line:sub(start_idx, i - 1)
+    offsets[#offsets + 1] = i - 1
+  end
+
+  local text = #tokens > 0 and (table.concat(tokens, '\n') .. '\n') or ''
+  return tokens, offsets, text
+end
+
+local function split_utf8_chars(str)
+  local chars = {}
+  local offsets = { 0 }
+  local len = #str
+  local i = 1
+
+  while i <= len do
+    local step = utf8_char_len(str:byte(i))
+    local stop = math.min(len, i + step - 1)
+    chars[#chars + 1] = str:sub(i, stop)
+    offsets[#offsets + 1] = stop
+    i = stop + 1
+  end
+
+  return chars, offsets
+end
+
+-- Trim common UTF-8 prefix/suffix on a single replaced token when doing so isolates
+-- a clean intra-token edit (pure insertion/deletion, whitespace, or >=60% shared chars).
+local function refine_token_pair(old_tok, new_tok, old_base, new_base)
+  local old_chars, old_off = split_utf8_chars(old_tok)
+  local new_chars, new_off = split_utf8_chars(new_tok)
+  local old_n, new_n = #old_chars, #new_chars
+
+  local prefix = 0
+  while prefix < old_n and prefix < new_n and old_chars[prefix + 1] == new_chars[prefix + 1] do
+    prefix = prefix + 1
+  end
+
+  local suffix = 0
+  while
+    suffix < (old_n - prefix)
+    and suffix < (new_n - prefix)
+    and old_chars[old_n - suffix] == new_chars[new_n - suffix]
+  do
+    suffix = suffix + 1
+  end
+
+  local shared = prefix + suffix
+  if shared == 0 then
+    return { start = old_base, stop = old_base + #old_tok },
+      { start = new_base, stop = new_base + #new_tok }
+  end
+
+  local is_whitespace = old_tok:match('^[ \t]+$') ~= nil and new_tok:match('^[ \t]+$') ~= nil
+  local min_n = math.min(old_n, new_n)
+  local pure_insert_or_delete = shared == min_n
+  local below_threshold = (shared / min_n) < TOKEN_REFINE_SHARED_MIN
+  if not is_whitespace and not pure_insert_or_delete and below_threshold then
+    return { start = old_base, stop = old_base + #old_tok },
+      { start = new_base, stop = new_base + #new_tok }
+  end
+
+  local left_start = old_base + old_off[prefix + 1]
+  local left_stop = old_base + old_off[old_n - suffix + 1]
+  local right_start = new_base + new_off[prefix + 1]
+  local right_stop = new_base + new_off[new_n - suffix + 1]
+
+  local left_range = left_stop > left_start and { start = left_start, stop = left_stop } or nil
+  local right_range = right_stop > right_start and { start = right_start, stop = right_stop } or nil
+  return left_range, right_range
+end
+
+-- Merge adjacent changed ranges separated by tiny non-whitespace connectors (e.g. '_', '.', '/').
+local function coalesce_ranges(ranges, line)
+  if #ranges <= 1 then
+    return ranges
+  end
+
+  local merged = { { start = ranges[1].start, stop = ranges[1].stop } }
+  for i = 2, #ranges do
+    local prev = merged[#merged]
+    local curr = ranges[i]
+    local gap_len = curr.start - prev.stop
+    if gap_len <= GAP_COALESCE_MAX_BYTES then
+      local gap = line:sub(prev.stop + 1, curr.start)
+      if not gap:find('%s') then
+        prev.stop = curr.stop
+      else
+        merged[#merged + 1] = { start = curr.start, stop = curr.stop }
+      end
+    else
+      merged[#merged + 1] = { start = curr.start, stop = curr.stop }
+    end
+  end
+  return merged
+end
+
+local function leading_indent_len(line)
+  local _, stop = line:find('^[ \t]*')
+  return stop or 0
+end
+
+local function non_indent_changed_bytes(ranges, indent)
+  local total = 0
+  for _, range in ipairs(ranges) do
+    local start = math.max(range.start, indent)
+    local stop = math.max(range.stop, indent)
+    total = total + (stop - start)
+  end
+  return total
 end
 
 -- Return lists of zero-based, end-exclusive byte ranges on each side.
--- Separate edits on a line stay separate instead of highlighting the text between them.
+-- Uses token-level diffing, semantic gap coalescing, and a similarity cutoff to avoid confetti.
 function M.compute_word_diff(old_line, new_line)
   if old_line == new_line then
     return nil
   end
 
-  local old_text, old_offsets = split_characters(old_line)
-  local new_text, new_offsets = split_characters(new_line)
+  if old_line == '' then
+    return { left = {}, right = { { start = 0, stop = #new_line } } }
+  end
+  if new_line == '' then
+    return { left = { { start = 0, stop = #old_line } }, right = {} }
+  end
+
+  local old_tokens, old_offsets, old_text = tokenize_line(old_line)
+  local new_tokens, new_offsets, new_text = tokenize_line(new_line)
   local hunks = vim.diff(old_text, new_text, { result_type = 'indices', algorithm = 'minimal' })
   local result = { left = {}, right = {} }
+
   for _, hunk in ipairs(hunks) do
-    if hunk[2] > 0 then
-      table.insert(result.left, {
-        start = old_offsets[hunk[1]],
-        stop = old_offsets[hunk[1] + hunk[2]],
-      })
-    end
-    if hunk[4] > 0 then
-      table.insert(result.right, {
-        start = new_offsets[hunk[3]],
-        stop = new_offsets[hunk[3] + hunk[4]],
-      })
+    local old_start, old_count, new_start, new_count = hunk[1], hunk[2], hunk[3], hunk[4]
+    if old_count == 1 and new_count == 1 then
+      local left_range, right_range = refine_token_pair(
+        old_tokens[old_start],
+        new_tokens[new_start],
+        old_offsets[old_start],
+        new_offsets[new_start]
+      )
+      if left_range then
+        result.left[#result.left + 1] = left_range
+      end
+      if right_range then
+        result.right[#result.right + 1] = right_range
+      end
+    else
+      if old_count > 0 then
+        result.left[#result.left + 1] = {
+          start = old_offsets[old_start],
+          stop = old_offsets[old_start + old_count],
+        }
+      end
+      if new_count > 0 then
+        result.right[#result.right + 1] = {
+          start = new_offsets[new_start],
+          stop = new_offsets[new_start + new_count],
+        }
+      end
     end
   end
+
+  result.left = coalesce_ranges(result.left, old_line)
+  result.right = coalesce_ranges(result.right, new_line)
+
+  if #result.left == 0 and #result.right == 0 then
+    return nil
+  end
+
+  -- Suppress noisy inline highlights when the line was mostly rewritten.
+  local old_indent = leading_indent_len(old_line)
+  local new_indent = leading_indent_len(new_line)
+  local total_content = (#old_line - old_indent) + (#new_line - new_indent)
+  if total_content > 0 then
+    local changed_content = non_indent_changed_bytes(result.left, old_indent)
+      + non_indent_changed_bytes(result.right, new_indent)
+    local unchanged_ratio = (total_content - changed_content) / total_content
+    if unchanged_ratio < INLINE_SIMILARITY_MIN then
+      return nil
+    end
+  end
+
   return result
 end
 
 -- Parse diff and create aligned content for side-by-side view
--- Uses GitHub-style pairing: consecutive deletions and additions are zipped together
+-- Uses similarity-based linematch pairing within each hunk for accurate alignment
 function M.parse_and_align_diff(diff_text)
   local lines = vim.split(diff_text, '\n')
   local left_content = {}
@@ -601,39 +823,106 @@ function M.parse_and_align_diff(diff_text)
   local pending_removes = {}
   local pending_adds = {}
 
-  -- Flush pending changes by pairing deletions with additions
+  local function emit_row(remove, add)
+    display_line = display_line + 1
+
+    if remove and add then
+      -- Paired modification - both sides have content
+      table.insert(left_content, remove.content)
+      table.insert(right_content, add.content)
+      table.insert(left_line_info, { num = remove.num, type = 'remove' })
+      table.insert(right_line_info, { num = add.num, type = 'add' })
+      table.insert(left_highlights, display_line)
+      table.insert(right_highlights, display_line)
+
+      word_diffs[display_line] = M.compute_word_diff(remove.content, add.content)
+    elseif remove then
+      -- Pure deletion - only left side has content
+      table.insert(left_content, remove.content)
+      table.insert(right_content, '')
+      table.insert(left_line_info, { num = remove.num, type = 'remove' })
+      table.insert(right_line_info, { num = nil, type = 'empty' })
+      table.insert(left_highlights, display_line)
+    else
+      -- Pure addition - only right side has content
+      table.insert(left_content, '')
+      table.insert(right_content, add.content)
+      table.insert(left_line_info, { num = nil, type = 'empty' })
+      table.insert(right_line_info, { num = add.num, type = 'add' })
+      table.insert(right_highlights, display_line)
+    end
+  end
+
+  -- Flush pending changes using Neovim's linematch alignment so inserted/deleted lines
+  -- do not shift subsequent modifications off by one.
   local function flush_pending()
-    local max_len = math.max(#pending_removes, #pending_adds)
+    local rem_count = #pending_removes
+    local add_count = #pending_adds
+    if rem_count == 0 and add_count == 0 then
+      return
+    end
 
-    for i = 1, max_len do
-      display_line = display_line + 1
-      local remove = pending_removes[i]
-      local add = pending_adds[i]
+    if rem_count == 0 then
+      for i = 1, add_count do
+        emit_row(nil, pending_adds[i])
+      end
+    elseif add_count == 0 then
+      for i = 1, rem_count do
+        emit_row(pending_removes[i], nil)
+      end
+    else
+      local old_lines = {}
+      for i = 1, rem_count do
+        old_lines[i] = pending_removes[i].content
+      end
+      local new_lines = {}
+      for i = 1, add_count do
+        new_lines[i] = pending_adds[i].content
+      end
 
-      if remove and add then
-        -- Paired modification - both sides have content
-        table.insert(left_content, remove.content)
-        table.insert(right_content, add.content)
-        table.insert(left_line_info, { num = remove.num, type = 'remove' })
-        table.insert(right_line_info, { num = add.num, type = 'add' })
-        table.insert(left_highlights, display_line)
-        table.insert(right_highlights, display_line)
+      local sub_hunks = vim.diff(
+        table.concat(old_lines, '\n') .. '\n',
+        table.concat(new_lines, '\n') .. '\n',
+        {
+          result_type = 'indices',
+          algorithm = 'histogram',
+          linematch = LINEMATCH_MAX_LINES,
+        }
+      )
 
-        word_diffs[display_line] = M.compute_word_diff(remove.content, add.content)
-      elseif remove then
-        -- Pure deletion - only left side has content
-        table.insert(left_content, remove.content)
-        table.insert(right_content, '')
-        table.insert(left_line_info, { num = remove.num, type = 'remove' })
-        table.insert(right_line_info, { num = nil, type = 'empty' })
-        table.insert(left_highlights, display_line)
-      else
-        -- Pure addition - only right side has content
-        table.insert(left_content, '')
-        table.insert(right_content, add.content)
-        table.insert(left_line_info, { num = nil, type = 'empty' })
-        table.insert(right_line_info, { num = add.num, type = 'add' })
-        table.insert(right_highlights, display_line)
+      local old_pos = 1
+      local new_pos = 1
+
+      for _, hunk in ipairs(sub_hunks) do
+        local s_old, c_old, s_new, c_new = hunk[1], hunk[2], hunk[3], hunk[4]
+        local gap_old_end = c_old > 0 and (s_old - 1) or s_old
+        local gap_new_end = c_new > 0 and (s_new - 1) or s_new
+
+        while old_pos <= gap_old_end and new_pos <= gap_new_end do
+          emit_row(pending_removes[old_pos], pending_adds[new_pos])
+          old_pos = old_pos + 1
+          new_pos = new_pos + 1
+        end
+
+        local span = math.max(c_old, c_new)
+        for offset = 0, span - 1 do
+          local rem = offset < c_old and pending_removes[s_old + offset] or nil
+          local add = offset < c_new and pending_adds[s_new + offset] or nil
+          emit_row(rem, add)
+        end
+
+        if c_old > 0 then
+          old_pos = s_old + c_old
+        end
+        if c_new > 0 then
+          new_pos = s_new + c_new
+        end
+      end
+
+      while old_pos <= rem_count or new_pos <= add_count do
+        emit_row(pending_removes[old_pos], pending_adds[new_pos])
+        old_pos = old_pos + 1
+        new_pos = new_pos + 1
       end
     end
 

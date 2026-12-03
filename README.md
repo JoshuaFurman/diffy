@@ -4,9 +4,9 @@ A Neovim plugin for displaying git diffs in a side-by-side floating window, simi
 
 ## Features
 
-- GitHub-style side-by-side diff display in floating windows
-- Soft-wrapped lines with aligned rows and a separate line-number gutter
-- Full-width red/green backgrounds with bold, stronger highlights on the exact changed characters
+- GitHub-style side-by-side diff display in floating windows with `linematch` line alignment
+- Soft-wrapped lines with aligned rows, hatched fillers, and a separate line-number gutter
+- Theme-derived diff backgrounds with token-level inline highlights that preserve Treesitter syntax colors
 - Synchronized scrolling between original and modified content
 - Syntax highlighting for the current file type
 - Easy to close with `q`, `<Esc>`, or `<C-c>`
@@ -73,17 +73,23 @@ require('diffy').setup({
 
 ### Highlight customization
 
-Diffy provides light/dark defaults without changing Neovim's global `Diff*` groups.
-Line backgrounds preserve syntax colors; exact changed characters also get bold text and a
-stronger background. Override these groups in your colorscheme configuration (reapply overrides
-on `ColorScheme` if you switch themes):
+Diffy automatically derives its default highlight colors from your active colorscheme
+(`NormalFloat`/`Normal`, `Added`/`Removed`, `NonText`) without modifying Neovim's global `Diff*`
+groups, and refreshes them automatically when your colorscheme or `background` changes.
+Line and inline backgrounds preserve syntax foreground colors. Explicit overrides are always
+preserved:
 
 ```lua
 vim.api.nvim_set_hl(0, 'DiffyAdd', { bg = '#142b21' })
 vim.api.nvim_set_hl(0, 'DiffyDelete', { bg = '#2b1b20' })
-vim.api.nvim_set_hl(0, 'DiffyAddText', { bg = '#1f633b', bold = true })
-vim.api.nvim_set_hl(0, 'DiffyDeleteText', { bg = '#7d2834', bold = true })
-vim.api.nvim_set_hl(0, 'DiffyFiller', { bg = '#161b22' })
+vim.api.nvim_set_hl(0, 'DiffyAddText', { bg = '#1f633b' })
+vim.api.nvim_set_hl(0, 'DiffyDeleteText', { bg = '#7d2834' })
+vim.api.nvim_set_hl(0, 'DiffyFiller', { fg = '#33353a', bg = '#161b22' })
+vim.api.nvim_set_hl(0, 'DiffyAddSign', { fg = '#3fb950', bg = '#142b21' })
+vim.api.nvim_set_hl(0, 'DiffyDeleteSign', { fg = '#f85149', bg = '#2b1b20' })
+vim.api.nvim_set_hl(0, 'DiffyAddNr', { fg = '#8b949e', bg = '#142b21' })
+vim.api.nvim_set_hl(0, 'DiffyDeleteNr', { fg = '#8b949e', bg = '#2b1b20' })
+vim.api.nvim_set_hl(0, 'DiffyFillerNr', { fg = '#33353a', bg = '#161b22' })
 ```
 
 ## Testing

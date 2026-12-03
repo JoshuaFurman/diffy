@@ -2,48 +2,319 @@ local M = {}
 
 local namespace = vim.api.nvim_create_namespace('diffy_content')
 local padding_namespace = vim.api.nvim_create_namespace('diffy_padding')
+local filler_namespace = vim.api.nvim_create_namespace('diffy_filler')
+local ts_namespace = vim.api.nvim_create_namespace('diffy_treesitter')
+
+local LINE_HL_PRIORITY = 150
+local INLINE_HL_PRIORITY = 200
+local TS_MAX_PRIORITY = LINE_HL_PRIORITY - 10
+local FILLER_CHAR = '╱'
+
 local row_heights = {}
 local text_heights = {}
 local text_widths = {}
+local empty_rows = {}
+local ts_buffers = {}
+local applied_defaults = {}
+local ts_provider_registered = false
 
--- Preserve syntax colors; only exact inline changes receive bold emphasis.
+local function blend_color(bg, fg, alpha)
+  local bg_r = math.floor(bg / 0x10000) % 0x100
+  local bg_g = math.floor(bg / 0x100) % 0x100
+  local bg_b = bg % 0x100
+
+  local fg_r = math.floor(fg / 0x10000) % 0x100
+  local fg_g = math.floor(fg / 0x100) % 0x100
+  local fg_b = fg % 0x100
+
+  local r = math.floor(bg_r * (1 - alpha) + fg_r * alpha + 0.5)
+  local g = math.floor(bg_g * (1 - alpha) + fg_g * alpha + 0.5)
+  local b = math.floor(bg_b * (1 - alpha) + fg_b * alpha + 0.5)
+
+  return r * 0x10000 + g * 0x100 + b
+end
+
+local function get_hl_color(names, field, fallback)
+  for _, name in ipairs(names) do
+    local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
+    if hl and hl[field] then
+      return hl[field]
+    end
+  end
+  return fallback
+end
+
+local function apply_default_hl(name, def)
+  local current = vim.api.nvim_get_hl(0, { name = name })
+  if next(current) == nil or vim.deep_equal(current, applied_defaults[name]) then
+    vim.api.nvim_set_hl(0, name, def)
+    applied_defaults[name] = vim.deepcopy(def)
+  end
+end
+
+-- Derive diff highlights from the active colorscheme so backgrounds harmonize with
+-- NormalFloat/Normal while preserving syntax foreground colors and explicit user overrides.
 function M.setup_highlights()
   local light = vim.o.background == 'light'
-  local colors = {
-    DiffyAdd = { light and '#dafbe1' or '#142b21', light and 194 or 22 },
-    DiffyDelete = { light and '#ffebe9' or '#2b1b20', light and 224 or 52 },
-    DiffyAddText = { light and '#abf2bc' or '#1f633b', light and 157 or 28 },
-    DiffyDeleteText = { light and '#ffcecb' or '#7d2834', light and 217 or 88 },
-    DiffyFiller = { light and '#f6f8fa' or '#161b22', light and 255 or 234 },
-  }
-  for name, color in pairs(colors) do
-    local highlight = { bg = color[1], ctermbg = color[2], default = true }
-    if name == 'DiffyAddText' or name == 'DiffyDeleteText' then
-      highlight.bold = true
-    end
-    vim.api.nvim_set_hl(0, name, highlight)
+  local base_bg = get_hl_color({ 'NormalFloat', 'Normal' }, 'bg', light and 0xffffff or 0x161b22)
+  local base_fg = get_hl_color({ 'NormalFloat', 'Normal' }, 'fg', light and 0x1f2328 or 0xe6edf3)
+  local non_text_fg =
+    get_hl_color({ 'NonText', 'LineNr', 'Comment' }, 'fg', blend_color(base_bg, base_fg, 0.35))
+
+  local default_add = light and 0x1a7f37 or 0x3fb950
+  local default_del = light and 0xcf222e or 0xf85149
+  local add_accent =
+    get_hl_color({ 'Added', 'GitSignsAdd', 'DiagnosticOk' }, 'fg', default_add)
+  local del_accent =
+    get_hl_color({ 'Removed', 'GitSignsDelete', 'DiagnosticError' }, 'fg', default_del)
+
+  if add_accent == base_bg then
+    add_accent = default_add
   end
+  if del_accent == base_bg then
+    del_accent = default_del
+  end
+
+  local line_alpha = light and 0.14 or 0.16
+  local text_alpha = light and 0.32 or 0.34
+
+  local add_line_bg = blend_color(base_bg, add_accent, line_alpha)
+  local del_line_bg = blend_color(base_bg, del_accent, line_alpha)
+  local add_text_bg = blend_color(base_bg, add_accent, text_alpha)
+  local del_text_bg = blend_color(base_bg, del_accent, text_alpha)
+
+  local filler_bg = blend_color(base_bg, base_fg, light and 0.03 or 0.04)
+  local filler_fg = blend_color(filler_bg, non_text_fg, light and 0.45 or 0.55)
+
+  local add_nr_fg = blend_color(add_line_bg, base_fg, 0.52)
+  local del_nr_fg = blend_color(del_line_bg, base_fg, 0.52)
+
+  local defs = {
+    DiffyAdd = { bg = add_line_bg, ctermbg = light and 194 or 22 },
+    DiffyDelete = { bg = del_line_bg, ctermbg = light and 224 or 52 },
+    DiffyAddText = { bg = add_text_bg, ctermbg = light and 157 or 28 },
+    DiffyDeleteText = { bg = del_text_bg, ctermbg = light and 217 or 88 },
+    DiffyFiller = {
+      fg = filler_fg,
+      bg = filler_bg,
+      ctermfg = light and 250 or 238,
+      ctermbg = light and 255 or 234,
+    },
+    DiffyAddSign = {
+      fg = add_accent,
+      bg = add_line_bg,
+      ctermfg = light and 28 or 77,
+      ctermbg = light and 194 or 22,
+    },
+    DiffyDeleteSign = {
+      fg = del_accent,
+      bg = del_line_bg,
+      ctermfg = light and 160 or 203,
+      ctermbg = light and 224 or 52,
+    },
+    DiffyAddNr = {
+      fg = add_nr_fg,
+      bg = add_line_bg,
+      ctermfg = light and 242 or 246,
+      ctermbg = light and 194 or 22,
+    },
+    DiffyDeleteNr = {
+      fg = del_nr_fg,
+      bg = del_line_bg,
+      ctermfg = light and 242 or 246,
+      ctermbg = light and 224 or 52,
+    },
+    DiffyFillerNr = {
+      fg = filler_fg,
+      bg = filler_bg,
+      ctermfg = light and 250 or 238,
+      ctermbg = light and 255 or 234,
+    },
+    DiffySeparator = {
+      fg = non_text_fg,
+      bg = filler_bg,
+      ctermfg = light and 248 or 240,
+      ctermbg = light and 255 or 234,
+    },
+  }
+
+  for name, def in pairs(defs) do
+    apply_default_hl(name, def)
+  end
+end
+
+local function on_ts_win(_, _win, buf, topline, botline)
+  local state = ts_buffers[buf]
+  if not state then
+    return false
+  end
+
+  local min_clean, max_clean
+  for disp = topline, botline do
+    local clean = state.display_to_clean[disp]
+    if clean then
+      if not min_clean then
+        min_clean = clean
+      end
+      max_clean = clean
+    end
+  end
+  if not min_clean then
+    return false
+  end
+
+  state.parser:for_each_tree(function(tree, ltree)
+    local lang = ltree:lang()
+    local query = vim.treesitter.query.get(lang, 'highlights')
+    if not query then
+      return
+    end
+
+    for id, node, metadata in
+      query:iter_captures(tree:root(), state.source, min_clean, max_clean + 1)
+    do
+      local capture = query.captures[id]
+      if capture and capture:sub(1, 1) ~= '_' and capture ~= 'spell' and capture ~= 'nospell' then
+        local capture_meta = metadata and metadata[id]
+        local range = capture_meta and capture_meta.range
+        local sr, sc, er, ec
+        if range then
+          sr, sc, er, ec = range[1], range[2], range[3], range[4]
+        else
+          sr, sc, er, ec = node:range()
+        end
+
+        if er > sr and ec == 0 then
+          er = er - 1
+          ec = #(state.lines[er + 1] or '')
+        end
+
+        if er >= min_clean and sr <= max_clean then
+          local hl_group = '@' .. capture .. '.' .. lang
+          local prio_meta = capture_meta or metadata
+          local raw_prio = tonumber(prio_meta and prio_meta.priority)
+            or vim.hl.priorities.treesitter
+          local priority = math.min(raw_prio, TS_MAX_PRIORITY)
+
+          local first_row = math.max(sr, min_clean)
+          local last_row = math.min(er, max_clean)
+          for row = first_row, last_row do
+            local disp_row = state.clean_to_display[row]
+            if disp_row and disp_row >= topline and disp_row <= botline then
+              local line_len = #(state.lines[row + 1] or '')
+              local start_col = row == sr and math.min(sc, line_len) or 0
+              local end_col = row == er and math.min(ec, line_len) or line_len
+              if end_col > start_col then
+                vim.api.nvim_buf_set_extmark(buf, ts_namespace, disp_row, start_col, {
+                  end_col = end_col,
+                  hl_group = hl_group,
+                  priority = priority,
+                  ephemeral = true,
+                })
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
+
+  return false
+end
+
+local function ensure_ts_provider()
+  if ts_provider_registered then
+    return
+  end
+  vim.api.nvim_set_decoration_provider(ts_namespace, { on_win = on_ts_win })
+  ts_provider_registered = true
+end
+
+-- Parse only the real source lines (excluding injected empty filler/separator lines)
+-- with Treesitter and project highlights onto the aligned buffer viewport on demand.
+-- Falls back to standard Vim syntax if no Treesitter parser/query is available.
+function M.attach_syntax(buf, content, line_info, ft, source_buf)
+  ts_buffers[buf] = nil
+
+  local lang
+  if source_buf and vim.api.nvim_buf_is_valid(source_buf) then
+    local active = vim.treesitter.highlighter.active[source_buf]
+    if active and active.tree then
+      lang = active.tree:lang()
+    end
+  end
+  if (not lang or lang == '') and ft and ft ~= '' then
+    lang = vim.treesitter.language.get_lang(ft) or ft
+  end
+
+  if lang and lang ~= '' then
+    local ok_query, query = pcall(vim.treesitter.query.get, lang, 'highlights')
+    if ok_query and query then
+      local clean_lines = {}
+      local display_to_clean = {}
+      local clean_to_display = {}
+
+      for idx, text in ipairs(content or {}) do
+        local info = line_info and line_info[idx]
+        if not info or (info.type ~= 'empty' and info.type ~= 'separator') then
+          local clean_row = #clean_lines
+          local disp_row = idx - 1
+          clean_lines[clean_row + 1] = text
+          display_to_clean[disp_row] = clean_row
+          clean_to_display[clean_row] = disp_row
+        end
+      end
+
+      local clean_source = table.concat(clean_lines, '\n')
+      local ok, parser = pcall(vim.treesitter.get_string_parser, clean_source, lang)
+      if ok and parser then
+        local parsed_ok = pcall(parser.parse, parser, true)
+        if parsed_ok then
+          ts_buffers[buf] = {
+            source = clean_source,
+            lines = clean_lines,
+            parser = parser,
+            display_to_clean = display_to_clean,
+            clean_to_display = clean_to_display,
+          }
+          ensure_ts_provider()
+          return true
+        end
+      end
+    end
+  end
+
+  if ft and ft ~= '' then
+    vim.bo[buf].syntax = ft
+  end
+  return false
 end
 
 local function highlight_side(buf, info, word_diffs, side, group)
   vim.api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
+  local side_empty = {}
+  empty_rows[buf] = side_empty
+
   for row, line in ipairs(info or {}) do
     local line_group
     if line.type == 'add' or line.type == 'remove' then
       line_group = group
     elseif line.type == 'empty' then
       line_group = 'DiffyFiller'
+      side_empty[row] = true
+    elseif line.type == 'separator' then
+      line_group = 'DiffySeparator'
     end
     if line_group then
       -- line_hl_group is composited over inline backgrounds regardless of priority.
-      -- A range through the newline still fills wrapped rows/EOL, but lets the
-      -- higher-priority character ranges supply their own backgrounds.
+      -- A range through the newline still fills wrapped rows/EOL, while letting
+      -- higher-priority inline ranges supply their own backgrounds.
       vim.api.nvim_buf_set_extmark(buf, namespace, row - 1, 0, {
         end_row = row,
         end_col = 0,
         hl_group = line_group,
         hl_eol = true,
-        priority = 100,
+        priority = LINE_HL_PRIORITY,
       })
     end
     local ranges = word_diffs[row] and word_diffs[row][side] or {}
@@ -51,7 +322,7 @@ local function highlight_side(buf, info, word_diffs, side, group)
       vim.api.nvim_buf_set_extmark(buf, namespace, row - 1, range.start, {
         end_col = range.stop,
         hl_group = group .. 'Text',
-        priority = 200,
+        priority = INLINE_HL_PRIORITY,
       })
     end
   end
@@ -64,13 +335,14 @@ function M.highlight(left, right, data)
   highlight_side(right, data.right_line_info, data.word_diffs or {}, 'right', 'DiffyAdd')
 end
 
--- Pad the shorter side with virtual rows, keeping buffer/source line mappings intact.
+-- Pad the shorter side with virtual rows and render diagonal hatches on empty filler rows.
 -- Neovim measures wrapping, including tabs and wide characters, for us.
 function M.align(left, right)
   row_heights, text_heights, text_widths = {}, {}, {}
   for _, win in ipairs({ left, right }) do
     local buf = vim.api.nvim_win_get_buf(win)
     vim.api.nvim_buf_clear_namespace(buf, padding_namespace, 0, -1)
+    vim.api.nvim_buf_clear_namespace(buf, filler_namespace, 0, -1)
     text_widths[win] =
       math.max(1, vim.api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff)
     text_heights[win] = {}
@@ -86,8 +358,19 @@ function M.align(left, right)
   end
   for _, win in ipairs({ left, right }) do
     local buf = vim.api.nvim_win_get_buf(win)
-    local blank = { { string.rep(' ', text_widths[win]), 'DiffyFiller' } }
+    local hatch = string.rep(FILLER_CHAR, text_widths[win])
+    local blank = { { hatch, 'DiffyFiller' } }
+    local side_empty = empty_rows[buf] or {}
+
     for row, height in ipairs(text_heights[win]) do
+      if side_empty[row] then
+        vim.api.nvim_buf_set_extmark(buf, filler_namespace, row - 1, 0, {
+          virt_text = { { hatch, 'DiffyFiller' } },
+          virt_text_pos = 'overlay',
+          hl_mode = 'combine',
+          priority = LINE_HL_PRIORITY,
+        })
+      end
       local padding = {}
       for _ = height + 1, row_heights[row] do
         padding[#padding + 1] = blank
@@ -129,6 +412,8 @@ end
 
 function M.clear()
   row_heights, text_heights, text_widths = {}, {}, {}
+  empty_rows = {}
+  ts_buffers = {}
 end
 
 return M
