@@ -82,8 +82,8 @@ Inside the bottom Result pane, all normal Vim editing keys work untouched; press
 
 ```lua
 require('diffy').setup({
-  width = 0.8,      -- Window width as fraction of screen
-  height = 0.8,     -- Window height as fraction of screen
+  width = 0.95,     -- Window width as fraction of screen
+  height = 0.95,    -- Window height as fraction of screen
   border = 'rounded', -- Border style
   winblend = 0,    -- Opaque panes for readable diff colors
   wrap = true,     -- Soft-wrap long lines; false restores horizontal scrolling

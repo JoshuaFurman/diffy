@@ -357,15 +357,17 @@ end
 
 local function get_layout()
   local config = require("diffy").config
-  local width = math.max(6, math.min(vim.o.columns, math.floor(vim.o.columns * config.width)))
+  local raw_width = math.max(6, math.min(vim.o.columns, math.floor(vim.o.columns * config.width)))
+  local content_width = math.max(1, math.floor(raw_width / 2) - 2)
+  local width = 2 * (content_width + 2)
   local total_height =
     math.max(4, math.min(vim.o.lines - 1, math.floor(vim.o.lines * config.height)))
   return {
     width = width,
     height = total_height - 3,
-    col = math.floor((vim.o.columns - width) / 2),
-    row = math.floor((vim.o.lines - total_height) / 2),
-    content_width = math.max(1, math.floor(width / 2) - 2),
+    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+    row = math.max(0, math.floor((vim.o.lines - total_height) / 2)),
+    content_width = content_width,
   }
 end
 

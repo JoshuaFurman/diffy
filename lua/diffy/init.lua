@@ -2,8 +2,8 @@ local M = {}
 
 -- Configuration
 M.config = {
-  width = 0.8,
-  height = 0.8,
+  width = 0.95,
+  height = 0.95,
   border = 'rounded',
   winblend = 0,
   wrap = true,
